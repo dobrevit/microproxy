@@ -25,6 +25,61 @@ import (
 
 var responseHeadTerminator = []byte("\r\n\r\n")
 
+// onceCloseBody shares cleanup between Response.Write and the deferred close.
+type onceCloseBody struct {
+	io.ReadCloser
+	once sync.Once
+	err  error
+}
+
+func (b *onceCloseBody) Close() error {
+	b.once.Do(func() { b.err = b.ReadCloser.Close() })
+	return b.err
+}
+
+type continueOnRead struct {
+	io.ReadCloser
+	client   io.Writer
+	mu       sync.Mutex
+	canWrite bool
+	sent     bool
+}
+
+func (r *continueOnRead) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.canWrite && !r.sent {
+		r.sent = true
+		if _, err := io.WriteString(r.client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			r.mu.Unlock()
+			return 0, err
+		}
+	}
+	r.mu.Unlock()
+	return r.ReadCloser.Read(p)
+}
+
+func (r *continueOnRead) stop() {
+	r.mu.Lock()
+	r.canWrite = false
+	r.mu.Unlock()
+}
+
+func (r *continueOnRead) sentContinue() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sent
+}
+
+// Close does not drain a body the client was never asked to send. The response
+// path advertises "Connection: close" for that case instead, so the connection
+// is torn down rather than blocking on bytes that will never arrive.
+func (r *continueOnRead) Close() error {
+	if !r.sentContinue() {
+		return nil
+	}
+	return r.ReadCloser.Close()
+}
+
 type responseHeadWriter struct {
 	writer    io.Writer
 	head      bytes.Buffer
@@ -123,6 +178,10 @@ var _errorRespMaxLength int64 = 500
 
 const _tlsRecordTypeHandshake = byte(22)
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 type readBufferedConn struct {
 	net.Conn
 	r io.Reader
@@ -130,6 +189,15 @@ type readBufferedConn struct {
 
 func (c *readBufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
+}
+
+// CloseWrite forwards a write-side shutdown to the wrapped connection when it
+// supports one, so upgraded streams can propagate a client half-close.
+func (c *readBufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // ConnectAction enables the caller to override the standard connect flow.
@@ -269,15 +337,20 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 	// In HTTP/1.1 mode we hijack the connection.
 	// In HTTP/2 mode (r.ProtoMajor == 2), we take the H2 path as explained in RFC 8441 extended-CONNECT.
 	var proxyClient net.Conn
+	var hijackedReader *bufio.Reader
 	isH2Tunnel := false
 
 	if canHijack {
+		var rw *bufio.ReadWriter
 		var e error
-		proxyClient, _, e = hij.Hijack()
+		proxyClient, rw, e = hij.Hijack()
 		if e != nil {
 			ctx.Warnf("Cannot hijack connection: %v", e)
 			return
 		}
+		// rw.Reader still holds any bytes the HTTP server buffered while parsing the
+		// CONNECT request (e.g. a TLS ClientHello sent in the same write).
+		hijackedReader = rw.Reader
 	} else if r.ProtoMajor == 2 {
 		// The incoming CONNECT arrived over HTTP/2 (no hijacking available).
 		// Use h2StreamConn so reads/writes go directly against the H2 stream.
@@ -340,14 +413,20 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 		} else {
 			_, _ = proxyClient.Write([]byte(connectResponseLine(r, http.StatusOK, "Connection established")))
 
+			// The client may have sent its first bytes (e.g. a TLS ClientHello) in the
+			// same write as the CONNECT request, so those bytes are still in the request
+			// parser's buffer. Replay them before the raw connection instead of leaving
+			// them stranded.
+			clientSrc := bufferedClientReader(hijackedReader, proxyClient)
+
 			targetTCP, targetOK := targetSiteCon.(halfClosable)
 			proxyClientTCP, clientOK := proxyClient.(halfClosable)
 			if targetOK && clientOK {
 				go func() {
 					var wg sync.WaitGroup
 					wg.Add(2)
-					go copyAndClose(ctx, targetTCP, proxyClientTCP, &wg)
-					go copyAndClose(ctx, proxyClientTCP, targetTCP, &wg)
+					go copyAndClose(ctx, targetTCP, proxyClientTCP, clientSrc, &wg)
+					go copyAndClose(ctx, proxyClientTCP, targetTCP, targetTCP, &wg)
 					wg.Wait()
 					// Make sure to close the underlying TCP socket.
 					// CloseRead() and CloseWrite() keep it open until its timeout,
@@ -373,7 +452,7 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 				// of the connection remains open until it either times out or is reset by
 				// the client.
 				go func() {
-					err := copyOrWarn(ctx, targetSiteCon, proxyClient)
+					err := copyOrWarn(ctx, targetSiteCon, clientSrc)
 					if err != nil && proxy.ConnectionErrHandler != nil {
 						proxy.ConnectionErrHandler(proxyClient, ctx, err)
 					}
@@ -405,8 +484,11 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 		// For HTTP/2 (isH2Tunnel), the handler must block, the HTTP/2 server keeps the H2
 		// stream alive only while ServeHTTP is running; returning early closes the stream.
 		mitmWork := func() {
-			// Check if this is an HTTP or an HTTPS MITM request
-			readBuffer := bufio.NewReader(proxyClient)
+			// Check if this is an HTTP or an HTTPS MITM request. The CONNECT
+			// request was parsed through the hijacked reader, so any bytes the
+			// client sent in the same write (e.g. a TLS ClientHello) are buffered
+			// there and must be replayed before the raw connection.
+			readBuffer := bufio.NewReader(bufferedClientReader(hijackedReader, proxyClient))
 			peek, _ := readBuffer.Peek(1)
 			isTLS := len(peek) > 0 && peek[0] == _tlsRecordTypeHandshake
 
@@ -442,6 +524,9 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 				client = rawClientTls
 				if err := rawClientTls.HandshakeContext(context.Background()); err != nil {
 					ctx.Warnf("Cannot handshake client %v %v", r.Host, err)
+					if proxy.TLSHandshakeErrorHandler != nil {
+						proxy.TLSHandshakeErrorHandler(r.Host, err, ctx)
+					}
 					return
 				}
 				if proxy.AllowHTTP2 && rawClientTls.ConnectionState().NegotiatedProtocol == "h2" {
@@ -479,6 +564,15 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 				if err != nil {
 					return
 				}
+				// The hijacked MITM connection has no net/http server to send
+				// 100 Continue when a handler reads the request body.
+				hasBody := req.Body != nil && req.Body != http.NoBody
+				expectsContinue := headerContains(req.Header, "Expect", "100-continue")
+				var continueBody *continueOnRead
+				if req.ProtoAtLeast(1, 1) && hasBody && expectsContinue {
+					continueBody = &continueOnRead{ReadCloser: req.Body, client: client, canWrite: true}
+					req.Body = continueBody
+				}
 
 				// since we're converting the request, need to carry over the
 				// original connecting IP as well
@@ -493,11 +587,13 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 						hostToUse = r.Host // Fallback, if the internal Host header is missing
 					}
 
-					req.URL, err = url.Parse(scheme + "://" + hostToUse + req.URL.String())
+					urlToParse := scheme + "://" + hostToUse + req.URL.String()
+					parsedUrl, err := url.Parse(urlToParse)
 					if err != nil {
-						ctx.Warnf("Cannot parse URL %s: %v", scheme+"://"+hostToUse+req.URL.String(), err)
+						ctx.Warnf("Cannot parse URL %s: %v", urlToParse, err)
 						return
 					}
+					req.URL = parsedUrl
 				} else {
 					// Absolute-form request target
 					req.URL.Scheme = scheme
@@ -542,7 +638,6 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 					origBody := resp.Body
 					resp = proxy.filterResponse(resp, ctx)
 					bodyModified := resp.Body != origBody
-					defer resp.Body.Close()
 					if responseBodyAllowed(ctx.Req, resp) && resp.Body != http.NoBody && (bodyModified ||
 						(resp.ContentLength <= 0 && resp.Header.Get("Content-Length") == "")) {
 						// Return chunked encoded response when we don't know the length of the resp, if the body
@@ -562,26 +657,41 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 					resp.Proto = "HTTP/1.1"
 					resp.ProtoMajor = 1
 					resp.ProtoMinor = 1
+					if continueBody != nil {
+						continueBody.stop()
+					}
 
-					if isWebSocketHandshake(resp.Header) {
-						ctx.Logf("Response looks like websocket upgrade.")
+					// A 101 without a valid Upgrade/Connection handshake cannot be
+					// framed as a tunnel. Forwarding it would leave the client
+					// waiting on a stream the proxy will never relay, so report it
+					// as a bad gateway instead.
+					if resp.StatusCode == http.StatusSwitchingProtocols && !isProtocolSwitchResponse(resp) {
+						ctx.Warnf("Ignoring invalid 101 Switching Protocols response without a valid Upgrade handshake")
+						_ = resp.Body.Close()
+						httpError(client, ctx, errors.New("invalid protocol switch response"))
+						return false
+					}
+
+					if isProtocolSwitchResponse(resp) {
+						defer resp.Body.Close()
+						ctx.Logf("Response looks like protocol upgrade.")
 
 						// According to resp.Body documentation:
 						// As of Go 1.12, the Body will also implement io.Writer
 						// on a successful "101 Switching Protocols" response,
-						// as used by WebSockets and HTTP/2's "h2c" mode.
-						wsConn, ok := resp.Body.(io.ReadWriter)
+						// as used by WebSockets, h2c, and other protocol upgrades.
+						upgConn, ok := resp.Body.(io.ReadWriter)
 						if !ok {
-							ctx.Warnf("Unable to use Websocket connection")
+							ctx.Warnf("Unable to use upgraded connection")
 							return false
 						}
-						// Set Body to nil so resp.Write only writes the headers
-						// and returns immediately without blocking on the body
-						// (or else we wouldn't be able to proxy WebSocket data).
+						// Set Body to nil so the head writer only writes the
+						// headers and returns immediately without blocking on the
+						// body (or else we wouldn't be able to relay the stream).
 						resp.Body = nil
 						// Buffer the head so it ships as one TLS record, not one tiny record per header (trips strict clients).
 						bw := bufio.NewWriter(client)
-						if err := resp.Write(bw); err != nil {
+						if err := writeProtocolSwitchHead(bw, resp); err != nil {
 							ctx.Warnf("Cannot write response header from mitm'd client: %v", err)
 							return false
 						}
@@ -589,17 +699,36 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 							ctx.Warnf("Cannot flush response header from mitm'd client: %v", err)
 							return false
 						}
-						proxy.proxyWebsocket(ctx, wsConn, client)
+						// The client may have sent its first upgrade bytes (e.g. a
+						// WebSocket frame) in the same write as the upgrade request,
+						// so those bytes are still in the request parser's buffer.
+						// Replay them before the raw connection instead of leaving
+						// them stranded.
+						proxy.proxyUpgradedConn(ctx, upgConn, bufferedClientReader(clientReader.Reader(), client), client)
 						return false
 					}
 
+					// A "close" from either side ends the connection (RFC 9112 §9.6).
+					// A response filter or a custom RoundTripper may set
+					// "Connection: close" on the header without setting resp.Close,
+					// so normalize it before writing the response. The same applies
+					// when a final response is sent before the client was told to
+					// send the request body: the body is unread, so the connection
+					// cannot be reused (RFC 9110 §10.1.1).
+					if ctx.Req.Close || headerContains(resp.Header, "Connection", "close") ||
+						(continueBody != nil && !continueBody.sentContinue()) {
+						resp.Close = true
+					}
+
+					resp.Body = &onceCloseBody{ReadCloser: resp.Body}
+					defer resp.Body.Close()
 					writer := &responseHeadWriter{writer: client}
 					if err := resp.Write(writer); err != nil {
 						ctx.Warnf("Cannot write response from mitm'd client: %v", err)
 						return false
 					}
 
-					return true
+					return !resp.Close
 				}(req); !continueLoop {
 					return
 				}
@@ -657,8 +786,10 @@ func copyOrWarn(ctx *ProxyCtx, dst io.Writer, src io.Reader) error {
 	return err
 }
 
-func copyAndClose(ctx *ProxyCtx, dst, src halfClosable, wg *sync.WaitGroup) {
-	_, err := io.Copy(dst, src)
+// copyAndClose copies from srcReader to dst, then half-closes both. srcReader reads
+// src, possibly after bytes already buffered from it (see bufferedClientReader).
+func copyAndClose(ctx *ProxyCtx, dst, src halfClosable, srcReader io.Reader, wg *sync.WaitGroup) {
+	_, err := io.Copy(dst, srcReader)
 	if err != nil {
 		if !errors.Is(err, net.ErrClosed) {
 			ctx.Warnf("Error copying to client: %s", err.Error())
